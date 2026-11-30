@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 380" width="800" height="380" role="img"
+     aria-label="Diagram: three windows are arranged across a laptop and an external monitor. The monitor is unplugged and the windows pile up on the laptop. When the monitor is plugged back in, Perch moves each window back to where it was.">
+  <style>
+    .bg { fill: #14161a; }
+    .screen { fill: #1f232b; stroke: #3a404c; stroke-width: 2; }
+    .stand { fill: #3a404c; }
+    .label { font: 500 13px -apple-system, "Helvetica Neue", Arial, sans-serif; fill: #8a93a3; }
+    .caption { font: 600 19px -apple-system, "Helvetica Neue", Arial, sans-serif; fill: #f2f4f7; text-anchor: middle; opacity: 0; }
+    .bar { fill: rgba(0, 0, 0, 0.28); }
+    .dot { fill: rgba(255, 255, 255, 0.55); }
+
+    .win { animation: 12s ease-in-out infinite; }
+    #a { animation-name: move-a; }
+    #b { animation-name: move-b; }
+    #c { animation-name: move-c; }
+    #monitor { animation: monitor 12s ease-in-out infinite; }
+    #c1 { animation: cap1 12s linear infinite; }
+    #c2 { animation: cap2 12s linear infinite; }
+    #c3 { animation: cap3 12s linear infinite; }
+    #c4 { animation: cap4 12s linear infinite; }
+
+    /* 0-18% arranged, 18-26% pile up, 26-70% piled, 70-78% Perch restores, 78-100% arranged */
+    @keyframes move-a { 0%, 18% { transform: translate(0, 0); } 26%, 70% { transform: translate(-322px, 52px); } 78%, 100% { transform: translate(0, 0); } }
+    @keyframes move-b { 0%, 18% { transform: translate(0, 0); } 26%, 70% { transform: translate(-420px, 56px); } 78%, 100% { transform: translate(0, 0); } }
+    @keyframes move-c { 0%, 18% { transform: translate(0, 0); } 26%, 70% { transform: translate(10px, 14px); } 78%, 100% { transform: translate(0, 0); } }
+    @keyframes monitor { 0%, 18% { opacity: 1; } 24%, 44% { opacity: 0.18; } 50%, 100% { opacity: 1; } }
+    @keyframes cap1 { 0%, 16% { opacity: 1; } 19%, 100% { opacity: 0; } }
+    @keyframes cap2 { 0%, 19% { opacity: 0; } 22%, 44% { opacity: 1; } 47%, 100% { opacity: 0; } }
+    @keyframes cap3 { 0%, 47% { opacity: 0; } 50%, 68% { opacity: 1; } 71%, 100% { opacity: 0; } }
+    @keyframes cap4 { 0%, 71% { opacity: 0; } 74%, 97% { opacity: 1; } 100% { opacity: 0; } }
+
+    @media (prefers-reduced-motion: reduce) {
+      .win, #monitor, #c1, #c2, #c3, #c4 { animation: none; }
+      #c4 { opacity: 1; }
+    }
+  </style>
+
+  <rect class="bg" width="800" height="380" rx="14"/>
+
+  <!-- laptop -->
+  <rect class="screen" x="60" y="130" width="250" height="160" rx="8"/>
+  <rect class="stand" x="40" y="292" width="290" height="8" rx="4"/>
+  <text class="label" x="60" y="322">Laptop</text>
+
+  <!-- external monitor -->
+  <g id="monitor">
+    <rect class="screen" x="370" y="60" width="370" height="230" rx="8"/>
+    <rect class="stand" x="535" y="290" width="40" height="14"/>
+    <rect class="stand" x="495" y="302" width="120" height="6" rx="3"/>
+    <text class="label" x="370" y="322">External monitor</text>
+  </g>
+
+  <!-- windows, drawn at their saved positions -->
+  <g id="a" class="win">
+    <rect x="390" y="82" width="200" height="150" rx="6" fill="#4f8fe6"/>
+    <rect class="bar" x="390" y="82" width="200" height="16" rx="6"/>
+    <circle class="dot" cx="400" cy="90" r="2.5"/><circle class="dot" cx="408" cy="90" r="2.5"/><circle class="dot" cx="416" cy="90" r="2.5"/>
+  </g>
+  <g id="c" class="win">
+    <rect x="82" y="168" width="150" height="100" rx="6" fill="#d98a3d"/>
+    <rect class="bar" x="82" y="168" width="150" height="16" rx="6"/>
+    <circle class="dot" cx="92" cy="176" r="2.5"/><circle class="dot" cx="100" cy="176" r="2.5"/><circle class="dot" cx="108" cy="176" r="2.5"/>
+  </g>
+  <g id="b" class="win">
+    <rect x="602" y="82" width="118" height="120" rx="6" fill="#4cb782"/>
+    <rect class="bar" x="602" y="82" width="118" height="16" rx="6"/>
+    <circle class="dot" cx="612" cy="90" r="2.5"/><circle class="dot" cx="620" cy="90" r="2.5"/><circle class="dot" cx="628" cy="90" r="2.5"/>
+  </g>
+
+  <text id="c1" class="caption" x="400" y="36">Your windows, where you like them</text>
+  <text id="c2" class="caption" x="400" y="36">Unplug the monitor and they pile up</text>
+  <text id="c3" class="caption" x="400" y="36">Plug it back in and they stay piled up</text>
+  <text id="c4" class="caption" x="400" y="36">Perch puts every window back</text>
+</svg>

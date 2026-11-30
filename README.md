@@ -2,6 +2,8 @@
 
 **Perch is a free, open-source macOS menu-bar app that saves and restores window positions for each monitor setup.** When you plug in or unplug an external display, wake your Mac, or relaunch an app, Perch moves your windows back to where you left them.
 
+![Three windows are arranged across a laptop and an external monitor. Unplugging the monitor piles them onto the laptop, and Perch moves each one back when the monitor returns.](assets/demo.svg)
+
 It is an open-source alternative to [Stay](https://cordlessdog.com/stay/) and a free alternative to Display Maid, in a single Swift file you can read in ten minutes.
 
 ## The problem it fixes
@@ -76,6 +78,8 @@ The same binary runs one-off commands, which is handy for scripts and for checki
 /Applications/Perch.app/Contents/MacOS/Perch --restore --dry-run
 /Applications/Perch.app/Contents/MacOS/Perch --restore
 ```
+
+Add `--only <bundle id>` to save or restore a single app, for example `--store --only com.apple.Safari`.
 
 These use the Accessibility permission of the terminal you run them from.
 

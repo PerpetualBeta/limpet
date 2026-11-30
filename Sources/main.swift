@@ -257,27 +257,30 @@ final class Engine {
     let queue = DispatchQueue(label: "perch.engine")
 
     private let lock = NSLock()
-    private var layouts: [String: Layout] = [:]
     private let directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Perch")
     private var file: URL { directory.appendingPathComponent("layouts.json") }
 
-    private init() {
+    private init() {}
+
+    /// Read from disk every time, so the menu-bar app and the command line
+    /// never work from a stale copy of each other's saves.
+    private func load() -> [String: Layout] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let data = try? Data(contentsOf: file),
-           let decoded = try? decoder.decode([String: Layout].self, from: data) {
-            layouts = decoded
-        }
+        guard let data = try? Data(contentsOf: file),
+              let decoded = try? decoder.decode([String: Layout].self, from: data)
+        else { return [:] }
+        return decoded
     }
 
     func layout(for displays: [DisplayInfo]) -> Layout? {
         lock.lock()
         defer { lock.unlock() }
-        return layouts[configKey(displays)]
+        return load()[configKey(displays)]
     }
 
-    private func persist() {
+    private func persist(_ layouts: [String: Layout]) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -308,12 +311,13 @@ final class Engine {
         result.apps = captured.count
 
         lock.lock()
+        var layouts = load()
         var layout = layouts[configKey(displays)] ?? Layout(displays: displays, apps: [:], savedAt: Date())
         layout.displays = displays
         layout.savedAt = Date()
         layout.apps.merge(captured) { _, new in new }
         layouts[configKey(displays)] = layout
-        persist()
+        persist(layouts)
         lock.unlock()
 
         Log.write("Saved \(result.windows) windows in \(result.apps) apps for \(describe(displays))")
@@ -599,7 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // MARK: - Entry point
 
-/// `Perch --status | --store | --restore [--dry-run]` runs once and exits,
+/// `Perch --status | --store | --restore [--dry-run] [--only <bundle id>]` runs once and exits,
 /// for checking things from a terminal. No arguments starts the menu-bar app.
 func runCommandLine(_ arguments: [String]) -> Never {
     Log.echo = true
@@ -617,7 +621,12 @@ func runCommandLine(_ arguments: [String]) -> Never {
             print("Cannot read or move windows without Accessibility access.")
             exit(1)
         }
-        let targets = runningTargets()
+        var only: String?
+        if let flag = arguments.firstIndex(of: "--only"), flag + 1 < arguments.count {
+            only = arguments[flag + 1]
+        }
+        let targets = runningTargets(only: only)
+        if targets.isEmpty { print("No matching running apps.") }
         if arguments.contains("--store") {
             _ = Engine.shared.store(displays: displays, targets: targets)
         }
