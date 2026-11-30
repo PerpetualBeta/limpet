@@ -1,4 +1,4 @@
-// Perch: remembers where your windows sit for each set of displays and puts
+// Limpet: remembers where your windows sit for each set of displays and puts
 // them back when the displays change, an app launches, or the Mac wakes.
 //
 // Everything goes through the public Accessibility API (AXUIElement).
@@ -11,7 +11,7 @@ import ServiceManagement
 
 enum Log {
     static let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Logs/Perch.log")
+        .appendingPathComponent("Library/Logs/Limpet.log")
     private static let lock = NSLock()
     private static let stamp = ISO8601DateFormatter()
     static var echo = false
@@ -254,11 +254,11 @@ final class Engine {
     static let shared = Engine()
 
     /// All Accessibility work happens here so a slow app never blocks the menu.
-    let queue = DispatchQueue(label: "perch.engine")
+    let queue = DispatchQueue(label: "limpet.engine")
 
     private let lock = NSLock()
     private let directory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Perch")
+        .appendingPathComponent("Library/Application Support/Limpet")
     private var file: URL { directory.appendingPathComponent("layouts.json") }
 
     private init() {}
@@ -396,11 +396,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // First run: have macOS show its "allow Accessibility" prompt.
         let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(prompt)
-        Log.write("Perch launched. Accessibility \(trusted ? "granted" : "not granted yet"). \(describe(currentDisplays()))")
+        Log.write("Limpet launched. Accessibility \(trusted ? "granted" : "not granted yet"). \(describe(currentDisplays()))")
     }
 
     private func setIcon(_ symbol: String) {
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Perch")
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Limpet")
         image?.isTemplate = true
         statusItem.button?.image = image
     }
@@ -456,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             action("Allow Accessibility Access…", #selector(openAccessibilitySettings))
             menu.addItem(.separator())
         }
-        action("Quit Perch", #selector(quit))
+        action("Quit Limpet", #selector(quit))
     }
 
     // MARK: Actions
@@ -474,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func requireAccessibility() -> Bool {
         if AXIsProcessTrusted() { return true }
-        alert("Perch needs Accessibility access",
+        alert("Limpet needs Accessibility access",
               "macOS only lets an app read and move other apps' windows once you allow it under "
                   + "Privacy & Security → Accessibility.",
               settingsButton: true)
@@ -493,7 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let result = Engine.shared.store(displays: displays, targets: targets)
             DispatchQueue.main.async {
                 if result.windows == 0 {
-                    self.alert("No windows were saved", "Perch could not read any open windows.")
+                    self.alert("No windows were saved", "Limpet could not read any open windows.")
                 } else {
                     self.flash("Saved \(result.windows) windows in \(result.apps) apps")
                 }
@@ -603,7 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // MARK: - Entry point
 
-/// `Perch --status | --store | --restore [--dry-run] [--only <bundle id>]` runs once and exits,
+/// `Limpet --status | --store | --restore [--dry-run] [--only <bundle id>]` runs once and exits,
 /// for checking things from a terminal. No arguments starts the menu-bar app.
 func runCommandLine(_ arguments: [String]) -> Never {
     Log.echo = true

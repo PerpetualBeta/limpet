@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 380" width="800" height="380" role="img"
-     aria-label="Diagram: three windows are arranged across a laptop and an external monitor. The monitor is unplugged and the windows pile up on the laptop. When the monitor is plugged back in, Perch moves each window back to where it was.">
+     aria-label="Diagram: three windows are arranged across a laptop and an external monitor. The monitor is unplugged and the windows pile up on the laptop. When the monitor is plugged back in, Limpet moves each window back to where it was.">
   <style>
     .bg { fill: #14161a; }
     .screen { fill: #1f232b; stroke: #3a404c; stroke-width: 2; }
@@ -19,7 +19,7 @@
     #c3 { animation: cap3 12s linear infinite; }
     #c4 { animation: cap4 12s linear infinite; }
 
-    /* 0-18% arranged, 18-26% pile up, 26-70% piled, 70-78% Perch restores, 78-100% arranged */
+    /* 0-18% arranged, 18-26% pile up, 26-70% piled, 70-78% Limpet restores, 78-100% arranged */
     @keyframes move-a { 0%, 18% { transform: translate(0, 0); } 26%, 70% { transform: translate(-322px, 52px); } 78%, 100% { transform: translate(0, 0); } }
     @keyframes move-b { 0%, 18% { transform: translate(0, 0); } 26%, 70% { transform: translate(-420px, 56px); } 78%, 100% { transform: translate(0, 0); } }
     @keyframes move-c { 0%, 18% { transform: translate(0, 0); } 26%, 70% { transform: translate(10px, 14px); } 78%, 100% { transform: translate(0, 0); } }
@@ -70,5 +70,5 @@
   <text id="c1" class="caption" x="400" y="36">Your windows, where you like them</text>
   <text id="c2" class="caption" x="400" y="36">Unplug the monitor and they pile up</text>
   <text id="c3" class="caption" x="400" y="36">Plug it back in and they stay piled up</text>
-  <text id="c4" class="caption" x="400" y="36">Perch puts every window back</text>
+  <text id="c4" class="caption" x="400" y="36">Limpet puts every window back</text>
 </svg>
