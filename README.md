@@ -18,7 +18,7 @@ Limpet remembers a separate layout for every arrangement of displays (laptop onl
 
 ## Features
 
-- Save all window positions and sizes with one click, per display arrangement.
+- Saves window positions and sizes automatically, separately for every display arrangement. There is nothing to set up.
 - Restore automatically when displays are connected, disconnected or rearranged.
 - Restore an app's windows when that app launches.
 - Restore after wake from sleep when the displays changed while asleep.
@@ -43,17 +43,19 @@ Then allow it to move windows:
 1. macOS shows an Accessibility prompt on first launch. Choose **Open System Settings**.
 2. Under **Privacy & Security → Accessibility**, switch **Limpet** on.
 
-There is no prebuilt download yet, so building from source is the only way to install.
+There is no prebuilt download yet, so building from source is the only way to install. If `build.sh` finds no Apple Development certificate it signs ad hoc, and macOS then asks for the Accessibility permission again after each rebuild.
 
 ## Use
 
-Click the Limpet icon in the menu bar.
+Launch Limpet and allow Accessibility. That is all.
 
-1. Arrange your windows the way you like them.
-2. Choose **Save Window Positions**.
-3. Repeat once for each monitor setup you use.
+Limpet records where your windows are every ten seconds, separately for each monitor setup, and puts them back whenever that setup returns. The first time it sees a new setup it simply starts recording.
 
-From then on Limpet restores the matching layout by itself. **Restore Window Positions** does it on demand, and **Open at Login** keeps Limpet running after a restart.
+The menu-bar icon also has:
+
+- **Save Window Positions** and **Restore Window Positions**, to do either on demand.
+- **Save Automatically**, to switch the recording off and keep only the layouts you save by hand.
+- **Open at Login**, to keep Limpet running after a restart.
 
 ## How it works
 
@@ -61,13 +63,14 @@ From then on Limpet restores the matching layout by itself. **Restore Window Pos
 - For every app, Limpet records each window's frame, title, subrole, document and the roles of its top-level accessibility children.
 - On restore, live windows are matched to saved ones by a score over those fields, so a window is still recognised after its title changes.
 - Each matched window is positioned, sized, then positioned again, which avoids the size being clamped by the display it started on.
+- Automatic saving pauses during a display change, around sleep and wake, and while a launching app's windows are being restored, so a layout is never overwritten by the mess it is about to fix.
 
 Files Limpet writes:
 
 | File | Purpose |
 | --- | --- |
 | `~/Library/Application Support/Limpet/layouts.json` | Saved layouts |
-| `~/Library/Application Support/Limpet/layouts.previous.json` | The layouts file before the last save |
+| `~/Library/Application Support/Limpet/layouts.previous.json` | The layouts file before the last manual save |
 | `~/Library/Logs/Limpet.log` | What was saved and restored, and when |
 
 ## Command line
@@ -84,24 +87,6 @@ The same binary runs one-off commands, which is handy for scripts and for checki
 Add `--only <bundle id>` to save or restore a single app, for example `--store --only com.apple.Safari`.
 
 These use the Accessibility permission of the terminal you run them from.
-
-## Limitations
-
-Limpet is version 0.1 and deliberately small.
-
-- Minimised and full-screen windows are skipped.
-- Windows on other Spaces (Mission Control desktops) are untested.
-- There are no per-window rules, keyboard shortcuts, AppleScript or Shortcuts actions. Stay has all of these, so use it if you need them.
-- If `build.sh` finds no Apple Development certificate it signs ad hoc, and macOS then asks for the Accessibility permission again after each rebuild.
-
-## Uninstall
-
-```sh
-rm -rf /Applications/Limpet.app
-rm -rf ~/Library/Application\ Support/Limpet ~/Library/Logs/Limpet.log
-```
-
-Then remove Limpet from **Privacy & Security → Accessibility**.
 
 ## Licence
 

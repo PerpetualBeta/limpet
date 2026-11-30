@@ -119,7 +119,7 @@ func axSetSize(_ element: AXUIElement, _ size: CGSize) -> Bool {
 
 // MARK: - Model
 
-struct SavedWindow: Codable {
+struct SavedWindow: Codable, Equatable {
     var title: String
     var subrole: String
     /// Roles of the window's direct children: a cheap fingerprint that tells
@@ -129,7 +129,7 @@ struct SavedWindow: Codable {
     var frame: CGRect
 }
 
-struct SavedApp: Codable {
+struct SavedApp: Codable, Equatable {
     var name: String
     var windows: [SavedWindow]
 }
@@ -280,16 +280,16 @@ final class Engine {
         return load()[configKey(displays)]
     }
 
-    private func persist(_ layouts: [String: Layout]) {
+    private func persist(_ layouts: [String: Layout], backup: Bool) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: file.path) {
-                let backup = directory.appendingPathComponent("layouts.previous.json")
-                try? FileManager.default.removeItem(at: backup)
-                try? FileManager.default.copyItem(at: file, to: backup)
+            if backup, FileManager.default.fileExists(atPath: file.path) {
+                let previous = directory.appendingPathComponent("layouts.previous.json")
+                try? FileManager.default.removeItem(at: previous)
+                try? FileManager.default.copyItem(at: file, to: previous)
             }
             try encoder.encode(layouts).write(to: file, options: .atomic)
         } catch {
@@ -297,29 +297,43 @@ final class Engine {
         }
     }
 
-    /// Saves the windows of the given apps for this display set. Apps that are
-    /// not running keep whatever was saved for them before.
-    func store(displays: [DisplayInfo], targets: [Target]) -> StoreResult {
+    /// Reads the current windows of the given apps. Slow (one Accessibility
+    /// round trip per app), so call it on `queue`.
+    func capture(targets: [Target]) -> [String: SavedApp] {
         var captured: [String: SavedApp] = [:]
-        var result = StoreResult()
         for target in targets {
             let windows = liveWindows(pid: target.pid).map(\.info)
             guard !windows.isEmpty else { continue }
             captured[target.bundleID, default: SavedApp(name: target.name, windows: [])].windows += windows
-            result.windows += windows.count
         }
-        result.apps = captured.count
+        return captured
+    }
 
+    /// Writes captured windows into the layout for this display set. Apps that
+    /// were not captured (not running, or no open windows) keep what was saved
+    /// for them before. Returns false when nothing differed from what is saved.
+    @discardableResult
+    func commit(displays: [DisplayInfo], captured: [String: SavedApp], backup: Bool) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
         var layouts = load()
-        var layout = layouts[configKey(displays)] ?? Layout(displays: displays, apps: [:], savedAt: Date())
+        let existing = layouts[configKey(displays)]
+        if let existing, captured.allSatisfy({ existing.apps[$0.key] == $0.value }) { return false }
+        var layout = existing ?? Layout(displays: displays, apps: [:], savedAt: Date())
         layout.displays = displays
         layout.savedAt = Date()
         layout.apps.merge(captured) { _, new in new }
         layouts[configKey(displays)] = layout
-        persist(layouts)
-        lock.unlock()
+        persist(layouts, backup: backup)
+        return true
+    }
 
+    /// A manual save: capture and commit in one step.
+    func store(displays: [DisplayInfo], targets: [Target]) -> StoreResult {
+        let captured = capture(targets: targets)
+        let result = StoreResult(apps: captured.count,
+                                 windows: captured.values.reduce(0) { $0 + $1.windows.count })
+        commit(displays: displays, captured: captured, backup: true)
         Log.write("Saved \(result.windows) windows in \(result.apps) apps for \(describe(displays))")
         return result
     }
@@ -370,11 +384,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settledKey = ""
     private var displaysChanged = false
     private var settle: DispatchWorkItem?
-    private var keyBeforeSleep = ""
     private var lastMessage = ""
 
+    // Auto-save writes whatever is on screen, so it must never run while the
+    // windows are in a state macOS put them in: during a display change,
+    // around sleep, or before a launching app's windows have been restored.
+    private var autoSaveTimer: Timer?
+    private var holdUntil = Date.distantPast
+    private var launchHolds: [String: Date] = [:]
+    private var generation = 0
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["RestoreOnDisplayChange": true, "RestoreOnAppLaunch": true])
+        defaults.register(defaults: ["AutoSave": true, "RestoreOnDisplayChange": true, "RestoreOnAppLaunch": true])
         settledKey = configKey(currentDisplays())
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -392,6 +413,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(didWake),
                               name: NSWorkspace.didWakeNotification, object: nil)
+
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.autoSave() }
+        timer.tolerance = 2
+        RunLoop.main.add(timer, forMode: .common)
+        autoSaveTimer = timer
 
         // First run: have macOS show its "allow Accessibility" prompt.
         let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -445,6 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         action("Restore Window Positions", #selector(restoreAll))
         menu.addItem(.separator())
 
+        action("Save Automatically", #selector(toggleAutoSave), checked: defaults.bool(forKey: "AutoSave"))
         action("Restore When Displays Change", #selector(toggleDisplayChange),
                checked: defaults.bool(forKey: "RestoreOnDisplayChange"))
         action("Restore When Apps Launch", #selector(toggleAppLaunch),
@@ -508,10 +535,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func restore(reason: String, targets: [Target], reportMissing: Bool = false) {
         let displays = currentDisplays()
+        hold(60)
         Engine.shared.queue.async {
             Log.write("Restore requested (\(reason))")
             let result = Engine.shared.restore(displays: displays, targets: targets)
             DispatchQueue.main.async {
+                // Unless the Mac started going to sleep meanwhile, let auto-save
+                // resume once the moved windows have had a moment to settle.
+                if self.holdUntil != .distantFuture { self.holdUntil = Date().addingTimeInterval(5) }
                 if !result.hadLayout {
                     if reportMissing {
                         self.alert("Nothing saved for these displays",
@@ -527,6 +558,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    @objc private func toggleAutoSave() {
+        defaults.set(!defaults.bool(forKey: "AutoSave"), forKey: "AutoSave")
     }
 
     @objc private func toggleDisplayChange() {
@@ -551,6 +586,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() { NSApp.terminate(nil) }
 
+    // MARK: Auto-save
+
+    private func hold(_ seconds: TimeInterval) {
+        generation += 1
+        holdUntil = max(holdUntil, Date().addingTimeInterval(seconds))
+    }
+
+    /// Every ten seconds, record where the windows are for the current display
+    /// set. The last save before a display change is the layout that gets
+    /// restored afterwards, so nothing here may run mid-change.
+    private func autoSave() {
+        guard defaults.bool(forKey: "AutoSave"), AXIsProcessTrusted(), Date() >= holdUntil else { return }
+        let displays = currentDisplays()
+        guard configKey(displays) == settledKey else { return }
+        let now = Date()
+        launchHolds = launchHolds.filter { $0.value > now }
+        let targets = runningTargets().filter { launchHolds[$0.bundleID] == nil }
+        let started = generation
+        Engine.shared.queue.async {
+            let captured = Engine.shared.capture(targets: targets)
+            DispatchQueue.main.async {
+                // Throw the capture away if anything happened while it was being
+                // read: the windows in it may already have been moved by macOS.
+                guard self.generation == started, Date() >= self.holdUntil,
+                      configKey(currentDisplays()) == self.settledKey
+                else { return }
+                let held = self.launchHolds
+                let safe = captured.filter { held[$0.key] == nil }
+                Engine.shared.queue.async {
+                    Engine.shared.commit(displays: displays, captured: safe, backup: false)
+                }
+            }
+        }
+    }
+
     // MARK: Triggers
 
     /// Fires for dock and menu-bar changes too, and several times while
@@ -558,6 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// and only after it has been quiet for two seconds.
     @objc private func screensChanged() {
         if configKey(currentDisplays()) != settledKey { displaysChanged = true }
+        hold(displaysChanged ? 15 : 4)
         settle?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.displaysSettled() }
         settle = work
@@ -569,15 +640,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let changed = displaysChanged || key != settledKey
         displaysChanged = false
         settledKey = key
-        guard changed, defaults.bool(forKey: "RestoreOnDisplayChange"), AXIsProcessTrusted() else { return }
+        guard changed else { return }
+        // Give apps a moment to finish reacting before anything is saved, even
+        // when there is no layout to restore for this display set.
+        hold(8)
+        guard defaults.bool(forKey: "RestoreOnDisplayChange"), AXIsProcessTrusted() else { return }
         restore(reason: "displays changed", targets: runningTargets())
     }
 
     @objc private func appLaunched(_ notification: Notification) {
-        guard defaults.bool(forKey: "RestoreOnAppLaunch"), AXIsProcessTrusted(),
-              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let bundleID = app.bundleIdentifier
         else { return }
+        // Keep auto-save away from this app until its windows have been
+        // restored; otherwise its launch positions would replace the saved ones.
+        launchHolds[bundleID] = Date().addingTimeInterval(10)
+        generation += 1
+        guard defaults.bool(forKey: "RestoreOnAppLaunch"), AXIsProcessTrusted() else { return }
         // Give the app time to open its windows.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             let targets = runningTargets(only: bundleID)
@@ -587,16 +666,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func willSleep() {
-        keyBeforeSleep = configKey(currentDisplays())
+        // Nothing is saved from here until the wake-up restore has run.
+        generation += 1
+        holdUntil = .distantFuture
     }
 
+    /// Displays often reconnect one at a time on wake and macOS shuffles
+    /// windows as they do. The saved layout is the state just before sleep, so
+    /// restoring it is always right, and a no-op when nothing moved.
     @objc private func didWake() {
+        generation += 1
+        holdUntil = Date().addingTimeInterval(20)
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self, self.defaults.bool(forKey: "RestoreOnDisplayChange"), AXIsProcessTrusted() else { return }
-            let key = configKey(currentDisplays())
-            guard key != self.keyBeforeSleep else { return }
-            self.settledKey = key
-            self.restore(reason: "displays changed during sleep", targets: runningTargets())
+            guard let self else { return }
+            self.settledKey = configKey(currentDisplays())
+            self.displaysChanged = false
+            guard self.defaults.bool(forKey: "RestoreOnDisplayChange"), AXIsProcessTrusted() else { return }
+            self.restore(reason: "woke from sleep", targets: runningTargets())
         }
     }
 }
