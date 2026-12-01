@@ -9,6 +9,8 @@ APP=build/Limpet.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources"
+cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 xcrun swiftc -O -swift-version 5 Sources/main.swift -o "$APP/Contents/MacOS/Limpet"
 
