@@ -1,17 +1,91 @@
 // Limpet: remembers where your windows sit for each set of displays and puts
 // them back when the displays change, an app launches, or the Mac wakes.
 //
-// Everything goes through the public Accessibility API (AXUIElement).
+// Everything goes through the public Accessibility API (AXUIElement), plus the
+// public window list (CGWindowListCopyWindowInfo) to count windows on other Spaces.
 
 import ApplicationServices
 import Cocoa
 import ServiceManagement
+
+// MARK: - Tuning
+
+/// Every timing and threshold Limpet uses, in one place.
+enum Tuning {
+    /// How often auto-save records window positions.
+    static let autoSaveInterval: TimeInterval = 10
+    static let autoSaveTolerance: TimeInterval = 2
+    /// Longest wait for one Accessibility reply before an app counts as not responding.
+    static let accessibilityTimeout: Float = 2
+    /// Windows smaller than this in either direction are ignored.
+    static let minimumWindowSide: CGFloat = 50
+    /// Child roles recorded per window for matching.
+    static let childRoleLimit = 40
+    /// Frames within this many points of each other count as the same.
+    static let frameTolerance: CGFloat = 1
+
+    /// Quiet time after the last screen notification before a display change is acted on.
+    static let displaySettleDelay: TimeInterval = 2
+    /// Auto-save pause while displays are changing.
+    static let holdDuringDisplayChange: TimeInterval = 15
+    /// Auto-save pause for other screen notifications (Dock, menu bar).
+    static let holdDuringScreenTweak: TimeInterval = 4
+    /// Auto-save pause after a display change settles, so apps can finish reacting.
+    static let holdAfterDisplayChange: TimeInterval = 8
+    /// Auto-save pause after a restore finishes, so moved windows can settle.
+    static let holdAfterRestore: TimeInterval = 5
+    /// Delay before the checking pass that follows a display-change or wake restore.
+    static let secondPassDelay: TimeInterval = 3
+    static let wakeRestoreDelay: TimeInterval = 5
+    static let holdAfterWake: TimeInterval = 20
+    /// Wait after a Space switch before reading the windows it shows.
+    static let spaceSettleDelay: TimeInterval = 1
+
+    /// How long a launching app is watched for windows it opens, and kept out of auto-save.
+    static let launchWatch: TimeInterval = 30
+    /// Delay before restoring windows a launching app has already opened.
+    static let launchFirstRestoreDelay: TimeInterval = 1
+    /// Wait after a window opens, so it has its title before it is matched.
+    static let windowCreatedDelay: TimeInterval = 0.5
+    /// Wait before trying again to watch an app that did not answer yet.
+    static let observerRetryDelay: TimeInterval = 1
+
+    /// Title-only changes are written at most this often.
+    static let titleRefreshInterval: TimeInterval = 300
+    private static let day: TimeInterval = 86_400
+    /// Saved windows that are neither on screen nor accounted for are dropped after this long.
+    static let forgetWindowAfter = 30 * day
+    /// Apps not seen for this long are dropped from a layout.
+    static let forgetAppAfter = 90 * day
+    /// Layouts for display setups not used for this long are dropped.
+    static let forgetLayoutAfter = 180 * day
+    /// The log rolls over to Limpet.previous.log beyond this size.
+    static let logLimitBytes: UInt64 = 1_000_000
+    static let flashDuration: TimeInterval = 1.5
+}
+
+/// Points awarded by matchScore.
+enum Score {
+    static let subrole = 20
+    static let title = 100
+    static let document = 60
+    static let childRoles = 20
+    static let size = 5
+    static let frame = 5
+    /// A pair needs at least a matching subrole, so a dialog never takes a main window's frame.
+    static let minimumPair = subrole
+    /// Putting back a window not seen since the displays changed needs a title
+    /// or document match, so a freshly opened window never takes an old one's place.
+    static let minimumToPutBack = subrole + document
+}
 
 // MARK: - Logging
 
 enum Log {
     static let url = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/Limpet.log")
+    private static let previousURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/Limpet.previous.log")
     private static let lock = NSLock()
     private static let stamp = ISO8601DateFormatter()
     static var echo = false
@@ -20,6 +94,7 @@ enum Log {
         lock.lock()
         defer { lock.unlock() }
         if echo { print(message) }
+        rollOverIfNeeded()
         let line = Data("\(stamp.string(from: Date())) \(message)\n".utf8)
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()
@@ -28,6 +103,15 @@ enum Log {
         } else {
             try? line.write(to: url)
         }
+    }
+
+    /// Keeps the log to two files of at most Tuning.logLimitBytes each.
+    private static func rollOverIfNeeded() {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        guard size > Tuning.logLimitBytes else { return }
+        try? FileManager.default.removeItem(at: previousURL)
+        try? FileManager.default.moveItem(at: url, to: previousURL)
     }
 }
 
@@ -69,6 +153,24 @@ func configKey(_ displays: [DisplayInfo]) -> String {
 func describe(_ displays: [DisplayInfo]) -> String {
     let sizes = displays.map { "\(Int($0.bounds.width)) × \(Int($0.bounds.height))" }
     return "\(displays.count) display\(displays.count == 1 ? "" : "s") (\(sizes.joined(separator: ", ")))"
+}
+
+/// Ordinary windows each process owns on every Space, minimised ones included.
+/// Reads only owners and bounds, which needs no extra permission.
+func windowCountsByProcess() -> [pid_t: Int] {
+    let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+    guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [:] }
+    var counts: [pid_t: Int] = [:]
+    for info in list {
+        guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: boundsInfo as CFDictionary),
+              bounds.width >= Tuning.minimumWindowSide, bounds.height >= Tuning.minimumWindowSide
+        else { continue }
+        counts[pid, default: 0] += 1
+    }
+    return counts
 }
 
 // MARK: - Accessibility helpers
@@ -117,6 +219,17 @@ func axSetSize(_ element: AXUIElement, _ size: CGSize) -> Bool {
     return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value) == .success
 }
 
+/// Position, size, position: a window moved onto another display can have its
+/// size clamped by the display it started on. Returns false when the window
+/// refused to move.
+@discardableResult
+func setFrame(_ element: AXUIElement, _ frame: CGRect) -> Bool {
+    let positioned = axSetPosition(element, frame.origin)
+    axSetSize(element, frame.size)
+    axSetPosition(element, frame.origin)
+    return positioned
+}
+
 // MARK: - Model
 
 struct SavedWindow: Codable, Equatable {
@@ -127,6 +240,16 @@ struct SavedWindow: Codable, Equatable {
     var childRoles: [String]
     var document: String?
     var frame: CGRect
+    /// When auto-save last recorded this window on screen. Files written before
+    /// this field existed lack it; those windows count as seen at the layout's savedAt.
+    var lastSeen: Date?
+
+    /// The same window without its timestamp, for comparing what was recorded.
+    var withoutTimestamp: SavedWindow {
+        var copy = self
+        copy.lastSeen = nil
+        return copy
+    }
 }
 
 struct SavedApp: Codable, Equatable {
@@ -153,6 +276,27 @@ struct LiveWindow {
     let info: SavedWindow
 }
 
+/// A window to put back, and where.
+typealias Move = (element: AXUIElement, frame: CGRect)
+
+/// What one app shows through the Accessibility API.
+struct WindowScan {
+    /// Ordinary windows on the current Space: the ones that can be saved and moved.
+    var visible: [LiveWindow] = []
+    /// Minimised and full-screen windows: present, but with no frame worth saving.
+    var hidden: [SavedWindow] = []
+    /// False when the app did not answer in time. It is then left alone.
+    var responsive = true
+}
+
+/// One app's windows as auto-save or a manual save read them.
+struct AppCapture {
+    var name: String
+    var scan: WindowScan
+    /// Ordinary windows the app owns on every Space, from the window server.
+    var total: Int
+}
+
 /// System processes that own no windows worth moving.
 let neverTouch: Set<String> = [
     "com.apple.dock", "com.apple.systemuiserver", "com.apple.notificationcenterui",
@@ -170,58 +314,81 @@ func runningTargets(only bundleID: String? = nil) -> [Target] {
     }
 }
 
-/// The app's ordinary windows. Minimised and full-screen windows are skipped:
-/// neither has a frame worth saving or restoring.
-func liveWindows(pid: pid_t) -> [LiveWindow] {
+/// The app's ordinary windows. Minimised and full-screen windows are listed
+/// apart: their frames are neither saved nor restored, but they still claim
+/// their saved entries so those are kept.
+func scanWindows(pid: pid_t) -> WindowScan {
     let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(app, 2.0)
-    return axElements(app, kAXWindowsAttribute).compactMap { window in
-        let subrole = axString(window, kAXSubroleAttribute) ?? ""
-        guard subrole == "AXStandardWindow" || subrole == "AXDialog" else { return nil }
-        if axBool(window, kAXMinimizedAttribute) == true { return nil }
-        if axBool(window, "AXFullScreen") == true { return nil }
-        guard let origin = axPoint(window, kAXPositionAttribute),
-              let size = axSize(window, kAXSizeAttribute),
-              size.width >= 50, size.height >= 50
-        else { return nil }
-        let roles = axElements(window, kAXChildrenAttribute).prefix(40)
-            .map { axString($0, kAXRoleAttribute) ?? "?" }
-        return LiveWindow(
-            element: window,
-            info: SavedWindow(
-                title: axString(window, kAXTitleAttribute) ?? "",
-                subrole: subrole,
-                childRoles: Array(roles),
-                document: axString(window, kAXDocumentAttribute),
-                frame: CGRect(origin: origin, size: size)))
+    AXUIElementSetMessagingTimeout(app, Tuning.accessibilityTimeout)
+    var raw: CFTypeRef?
+    // A hung app would make every later call wait out the timeout too.
+    if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .cannotComplete {
+        return WindowScan(responsive: false)
     }
+    var scan = WindowScan()
+    for window in (raw as? [AXUIElement]) ?? [] {
+        let subrole = axString(window, kAXSubroleAttribute) ?? ""
+        guard subrole == "AXStandardWindow" || subrole == "AXDialog" else { continue }
+        let hidden = axBool(window, kAXMinimizedAttribute) == true || axBool(window, "AXFullScreen") == true
+        let origin = axPoint(window, kAXPositionAttribute)
+        let size = axSize(window, kAXSizeAttribute)
+        let roles = axElements(window, kAXChildrenAttribute).prefix(Tuning.childRoleLimit)
+            .map { axString($0, kAXRoleAttribute) ?? "?" }
+        let info = SavedWindow(
+            title: axString(window, kAXTitleAttribute) ?? "",
+            subrole: subrole,
+            childRoles: Array(roles),
+            document: axString(window, kAXDocumentAttribute),
+            frame: CGRect(origin: origin ?? .zero, size: size ?? .zero))
+        if hidden {
+            scan.hidden.append(info)
+            continue
+        }
+        guard origin != nil, let size,
+              size.width >= Tuning.minimumWindowSide, size.height >= Tuning.minimumWindowSide
+        else { continue }
+        scan.visible.append(LiveWindow(element: window, info: info))
+    }
+    return scan
 }
 
 // MARK: - Matching
 
 func matchScore(_ saved: SavedWindow, _ live: SavedWindow) -> Int {
     var score = 0
-    if saved.subrole == live.subrole { score += 20 }
-    if !saved.title.isEmpty, saved.title == live.title { score += 100 }
-    if let document = saved.document, !document.isEmpty, document == live.document { score += 60 }
-    if saved.childRoles == live.childRoles { score += 20 }
-    if saved.frame.size == live.frame.size { score += 5 }
-    if saved.frame == live.frame { score += 5 }
+    if saved.subrole == live.subrole { score += Score.subrole }
+    if !saved.title.isEmpty, saved.title == live.title { score += Score.title }
+    if let document = saved.document, !document.isEmpty, document == live.document { score += Score.document }
+    if saved.childRoles == live.childRoles { score += Score.childRoles }
+    if saved.frame.size == live.frame.size { score += Score.size }
+    if saved.frame == live.frame { score += Score.frame }
     return score
 }
 
-/// Best pairs first; each saved and each live window is used once. A pair
-/// needs at least a matching subrole, so a dialog never takes a main window's
-/// frame. Returns (saved index, live index).
+/// How far apart two frames are, for breaking ties between equal scores.
+func frameDistance(_ a: CGRect, _ b: CGRect) -> CGFloat {
+    abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
+}
+
+/// Best pairs first; each saved and each live window is used once. Equal
+/// scores (several "zsh" windows, untitled windows) go to the closest frames,
+/// so look-alike windows keep their own places instead of following z-order.
+/// Returns (saved index, live index).
 func matchWindows(saved: [SavedWindow], live: [SavedWindow]) -> [(Int, Int)] {
-    var candidates: [(score: Int, saved: Int, live: Int)] = []
+    var candidates: [(score: Int, distance: CGFloat, saved: Int, live: Int)] = []
     for (s, savedWindow) in saved.enumerated() {
         for (l, liveWindow) in live.enumerated() {
             let score = matchScore(savedWindow, liveWindow)
-            if score >= 20 { candidates.append((score, s, l)) }
+            if score >= Score.minimumPair {
+                candidates.append((score, frameDistance(savedWindow.frame, liveWindow.frame), s, l))
+            }
         }
     }
-    candidates.sort { ($0.score, -$0.saved, -$0.live) > ($1.score, -$1.saved, -$1.live) }
+    candidates.sort { a, b in
+        if a.score != b.score { return a.score > b.score }
+        if a.distance != b.distance { return a.distance < b.distance }
+        return (a.saved, a.live) < (b.saved, b.live)
+    }
     var usedSaved = Set<Int>(), usedLive = Set<Int>(), pairs: [(Int, Int)] = []
     for candidate in candidates where !usedSaved.contains(candidate.saved) && !usedLive.contains(candidate.live) {
         usedSaved.insert(candidate.saved)
@@ -232,8 +399,79 @@ func matchWindows(saved: [SavedWindow], live: [SavedWindow]) -> [(Int, Int)] {
 }
 
 func nearlyEqual(_ a: CGRect, _ b: CGRect) -> Bool {
-    abs(a.minX - b.minX) <= 1 && abs(a.minY - b.minY) <= 1
-        && abs(a.width - b.width) <= 1 && abs(a.height - b.height) <= 1
+    abs(a.minX - b.minX) <= Tuning.frameTolerance && abs(a.minY - b.minY) <= Tuning.frameTolerance
+        && abs(a.width - b.width) <= Tuning.frameTolerance && abs(a.height - b.height) <= Tuning.frameTolerance
+}
+
+// MARK: - Merging
+
+struct MergedApp {
+    var app: SavedApp
+    /// Windows to put back because they had not been seen since the displays changed.
+    var moves: [Move]
+    /// True when a frame changed, a window opened or closed, or a window was seen
+    /// for the first time since the displays changed. Title-only changes are not.
+    var significant: Bool
+}
+
+/// Folds one app's captured windows into what was saved for it, window by
+/// window. Windows the capture cannot see (on another Space, minimised or full
+/// screen) keep their saved frames, as long as the window server says the app
+/// still has that many windows somewhere.
+func merge(saved: SavedApp?, capture: AppCapture, layoutSavedAt: Date, staleBefore: Date?, now: Date) -> MergedApp {
+    let old = saved?.windows ?? []
+    let live = capture.scan.visible
+    var windows: [SavedWindow] = []
+    var moves: [Move] = []
+    var significant = false
+    var usedOld = Set<Int>(), usedLive = Set<Int>()
+
+    func lastSeen(_ window: SavedWindow) -> Date { window.lastSeen ?? layoutSavedAt }
+
+    for (s, l) in matchWindows(saved: old, live: live.map(\.info)) {
+        usedOld.insert(s)
+        usedLive.insert(l)
+        let previous = old[s]
+        var window = live[l].info
+        if let staleBefore, lastSeen(previous) < staleBefore {
+            // First sighting since the displays changed, for example after a
+            // Space switch: record it, and put it back if it is out of place.
+            significant = true
+            if matchScore(previous, window) >= Score.minimumToPutBack, !nearlyEqual(window.frame, previous.frame) {
+                moves.append((element: live[l].element, frame: previous.frame))
+                window.frame = previous.frame
+            }
+        }
+        if !nearlyEqual(window.frame, previous.frame) { significant = true }
+        window.lastSeen = now
+        windows.append(window)
+    }
+    for (l, liveWindow) in live.enumerated() where !usedLive.contains(l) {
+        var window = liveWindow.info
+        window.lastSeen = now
+        windows.append(window)
+        significant = true
+    }
+
+    // Saved windows that are minimised or full screen keep their frames.
+    let unmatched = old.indices.filter { !usedOld.contains($0) }
+    for (u, _) in matchWindows(saved: unmatched.map { old[$0] }, live: capture.scan.hidden) {
+        usedOld.insert(unmatched[u])
+        windows.append(old[unmatched[u]])
+    }
+
+    // The rest are on another Space or closed. Keep as many as the app has
+    // windows beyond those accounted for, most recently seen first.
+    let room = max(0, capture.total - live.count - capture.scan.hidden.count)
+    let rest = old.indices.filter { !usedOld.contains($0) }.map { old[$0] }
+    let kept = rest
+        .filter { now.timeIntervalSince(lastSeen($0)) < Tuning.forgetWindowAfter }
+        .sorted { lastSeen($0) > lastSeen($1) }
+        .prefix(room)
+    windows += kept
+    if kept.count < rest.count { significant = true }
+
+    return MergedApp(app: SavedApp(name: capture.name, windows: windows), moves: moves, significant: significant)
 }
 
 // MARK: - Engine
@@ -298,59 +536,116 @@ final class Engine {
     }
 
     /// Reads the current windows of the given apps. Slow (one Accessibility
-    /// round trip per app), so call it on `queue`.
-    func capture(targets: [Target]) -> [String: SavedApp] {
-        var captured: [String: SavedApp] = [:]
+    /// round trip per app), so call it on `queue`. Apps that do not respond,
+    /// or show no windows, are left out and keep what was saved for them.
+    func capture(targets: [Target]) -> [String: AppCapture] {
+        let totals = windowCountsByProcess()
+        var captured: [String: AppCapture] = [:]
         for target in targets {
-            let windows = liveWindows(pid: target.pid).map(\.info)
-            guard !windows.isEmpty else { continue }
-            captured[target.bundleID, default: SavedApp(name: target.name, windows: [])].windows += windows
+            let scan = scanWindows(pid: target.pid)
+            guard scan.responsive, !(scan.visible.isEmpty && scan.hidden.isEmpty) else { continue }
+            let total = totals[target.pid] ?? 0
+            if var existing = captured[target.bundleID] {
+                existing.scan.visible += scan.visible
+                existing.scan.hidden += scan.hidden
+                existing.total += total
+                captured[target.bundleID] = existing
+            } else {
+                captured[target.bundleID] = AppCapture(name: target.name, scan: scan, total: total)
+            }
         }
         return captured
     }
 
-    /// Writes captured windows into the layout for this display set. Apps that
-    /// were not captured (not running, or no open windows) keep what was saved
-    /// for them before. Returns false when nothing differed from what is saved.
+    /// Merges captured windows into the layout for this display set and returns
+    /// the windows to put back. Apps that were not captured keep what was saved
+    /// for them before. With `throttleTitles`, a change to titles alone is
+    /// written at most every Tuning.titleRefreshInterval, so a busy title does
+    /// not rewrite the file on every pass. Also drops windows, apps and layouts
+    /// unused for longer than the Tuning limits.
     @discardableResult
-    func commit(displays: [DisplayInfo], captured: [String: SavedApp], backup: Bool) -> Bool {
+    func commit(displays: [DisplayInfo], captured: [String: AppCapture], backup: Bool,
+                staleBefore: Date? = nil, throttleTitles: Bool = true) -> [Move] {
         lock.lock()
         defer { lock.unlock() }
+        let now = Date()
+        let key = configKey(displays)
         var layouts = load()
-        let existing = layouts[configKey(displays)]
-        if let existing, captured.allSatisfy({ existing.apps[$0.key] == $0.value }) { return false }
-        var layout = existing ?? Layout(displays: displays, apps: [:], savedAt: Date())
+        let existing = layouts[key]
+        let previousSave = existing?.savedAt ?? .distantPast
+        var layout = existing ?? Layout(displays: displays, apps: [:], savedAt: previousSave)
+        var significant = existing == nil
+        var differs = false
+        var moves: [Move] = []
+
+        for (bundleID, capture) in captured {
+            let saved = layout.apps[bundleID]
+            let merged = merge(saved: saved, capture: capture, layoutSavedAt: previousSave,
+                               staleBefore: staleBefore, now: now)
+            significant = significant || merged.significant
+            differs = differs || merged.app.name != saved?.name
+                || merged.app.windows.map(\.withoutTimestamp) != (saved?.windows ?? []).map(\.withoutTimestamp)
+            moves += merged.moves
+            layout.apps[bundleID] = merged.app
+        }
+
+        let titlesDue = !throttleTitles || now.timeIntervalSince(previousSave) >= Tuning.titleRefreshInterval
+        guard significant || (differs && titlesDue) else { return [] }
+
         layout.displays = displays
-        layout.savedAt = Date()
-        layout.apps.merge(captured) { _, new in new }
-        layouts[configKey(displays)] = layout
+        layout.savedAt = now
+        layout.apps = layout.apps.filter { bundleID, app in
+            if captured[bundleID] != nil { return true }
+            let newest = app.windows.map { $0.lastSeen ?? previousSave }.max() ?? previousSave
+            return now.timeIntervalSince(newest) < Tuning.forgetAppAfter
+        }
+        layouts[key] = layout
+        layouts = layouts.filter { $0.key == key || now.timeIntervalSince($0.value.savedAt) < Tuning.forgetLayoutAfter }
         persist(layouts, backup: backup)
-        return true
+        return moves
+    }
+
+    /// Puts back windows that auto-save found out of place on their first
+    /// sighting since the displays changed.
+    func place(_ moves: [Move]) {
+        guard !moves.isEmpty else { return }
+        let failed = moves.filter { !setFrame($0.element, $0.frame) }.count
+        Log.write("Put back \(moves.count - failed) windows not seen since the displays changed, \(failed) failed")
     }
 
     /// A manual save: capture and commit in one step.
     func store(displays: [DisplayInfo], targets: [Target]) -> StoreResult {
         let captured = capture(targets: targets)
         let result = StoreResult(apps: captured.count,
-                                 windows: captured.values.reduce(0) { $0 + $1.windows.count })
-        commit(displays: displays, captured: captured, backup: true)
+                                 windows: captured.values.reduce(0) { $0 + $1.scan.visible.count })
+        commit(displays: displays, captured: captured, backup: true, throttleTitles: false)
         Log.write("Saved \(result.windows) windows in \(result.apps) apps for \(describe(displays))")
         return result
     }
 
-    func restore(displays: [DisplayInfo], targets: [Target], dryRun: Bool = false) -> RestoreResult {
+    /// Moves the targets' windows to their saved frames. With `only`, every
+    /// window is still matched, but only that one is moved.
+    func restore(displays: [DisplayInfo], targets: [Target], dryRun: Bool = false,
+                 only: AXUIElement? = nil) -> RestoreResult {
         var result = RestoreResult()
         guard let layout = layout(for: displays) else {
             result.hadLayout = false
             Log.write("No layout saved for \(describe(displays)); nothing to restore")
             return result
         }
+        var unresponsive: [String] = []
         for target in targets {
             guard let saved = layout.apps[target.bundleID] else { continue }
-            let live = liveWindows(pid: target.pid)
+            let scan = scanWindows(pid: target.pid)
+            guard scan.responsive else {
+                unresponsive.append(target.name)
+                continue
+            }
+            let live = scan.visible
             for (savedIndex, liveIndex) in matchWindows(saved: saved.windows, live: live.map(\.info)) {
                 let wanted = saved.windows[savedIndex].frame
                 let window = live[liveIndex]
+                if let only, !CFEqual(window.element, only) { continue }
                 if nearlyEqual(window.info.frame, wanted) {
                     result.inPlace += 1
                     continue
@@ -360,18 +655,59 @@ final class Engine {
                     result.moved += 1
                     continue
                 }
-                // Position, size, position: a window moved onto another display
-                // can have its size clamped by the display it started on.
-                let positioned = axSetPosition(window.element, wanted.origin)
-                axSetSize(window.element, wanted.size)
-                axSetPosition(window.element, wanted.origin)
-                if positioned { result.moved += 1 } else { result.failed += 1 }
+                if setFrame(window.element, wanted) { result.moved += 1 } else { result.failed += 1 }
             }
+        }
+        if !unresponsive.isEmpty {
+            Log.write("Skipped apps not responding: \(unresponsive.joined(separator: ", "))")
         }
         Log.write("\(dryRun ? "Dry run" : "Restore") for \(describe(displays)): "
             + "\(result.moved) moved, \(result.inPlace) already in place, \(result.failed) failed")
         return result
     }
+}
+
+// MARK: - Launch watching
+
+/// Reports each window a launching app opens, for a while after launch,
+/// because many apps open their windows well after launch has finished.
+final class LaunchWatcher {
+    var onWindowCreated: ((pid_t, AXUIElement) -> Void)?
+    private var observers: [pid_t: AXObserver] = [:]
+
+    func watch(pid: pid_t, for duration: TimeInterval, retry: Bool = true) {
+        var created: AXObserver?
+        guard AXObserverCreate(pid, windowCreatedCallback, &created) == .success, let observer = created else { return }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let app = AXUIElementCreateApplication(pid)
+        guard AXObserverAddNotification(observer, app, kAXWindowCreatedNotification as CFString, refcon) == .success
+        else {
+            // The app may not answer Accessibility requests yet.
+            if retry {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.observerRetryDelay) { [weak self] in
+                    self?.watch(pid: pid, for: duration - Tuning.observerRetryDelay, retry: false)
+                }
+            }
+            return
+        }
+        stop(pid: pid)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        observers[pid] = observer
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in self?.stop(pid: pid) }
+    }
+
+    func stop(pid: pid_t) {
+        guard let observer = observers.removeValue(forKey: pid) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+    }
+}
+
+private func windowCreatedCallback(_ observer: AXObserver, _ element: AXUIElement,
+                                   _ notification: CFString, _ refcon: UnsafeMutableRawPointer?) {
+    guard let refcon else { return }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(element, &pid) == .success else { return }
+    Unmanaged<LaunchWatcher>.fromOpaque(refcon).takeUnretainedValue().onWindowCreated?(pid, element)
 }
 
 // MARK: - Menu-bar app
@@ -388,11 +724,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Auto-save writes whatever is on screen, so it must never run while the
     // windows are in a state macOS put them in: during a display change,
-    // around sleep, or before a launching app's windows have been restored.
+    // around sleep, while a restore runs, or before a launching app's windows
+    // have been restored.
     private var autoSaveTimer: Timer?
     private var holdUntil = Date.distantPast
+    private var restoresRunning = 0
     private var launchHolds: [String: Date] = [:]
     private var generation = 0
+
+    /// When the displays last changed or the Mac last woke, if Limpet restored
+    /// then. Saved windows not seen since are put back the first time they
+    /// appear: after a Space switch, un-minimising or leaving full screen.
+    private var lastDisplayChange: Date?
+    private let launchWatcher = LaunchWatcher()
+
+    private var canSave: Bool { restoresRunning == 0 && Date() >= holdUntil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         defaults.register(defaults: ["AutoSave": true, "RestoreOnDisplayChange": true, "RestoreOnAppLaunch": true])
@@ -413,9 +759,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(didWake),
                               name: NSWorkspace.didWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(spaceChanged),
+                              name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        launchWatcher.onWindowCreated = { [weak self] pid, window in self?.windowCreated(pid: pid, window: window) }
 
-        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.autoSave() }
-        timer.tolerance = 2
+        let timer = Timer(timeInterval: Tuning.autoSaveInterval, repeats: true) { [weak self] _ in self?.autoSave() }
+        timer.tolerance = Tuning.autoSaveTolerance
         RunLoop.main.add(timer, forMode: .common)
         autoSaveTimer = timer
 
@@ -434,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func flash(_ message: String) {
         lastMessage = message
         setIcon("checkmark.circle")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.flashDuration) { [weak self] in
             self?.setIcon("macwindow.on.rectangle")
         }
     }
@@ -533,16 +882,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restore(reason: "menu", targets: runningTargets(), reportMissing: true)
     }
 
-    private func restore(reason: String, targets: [Target], reportMissing: Bool = false) {
+    private func restore(reason: String, targets: [Target], window: AXUIElement? = nil, reportMissing: Bool = false) {
         let displays = currentDisplays()
-        hold(60)
+        restoresRunning += 1
+        generation += 1
         Engine.shared.queue.async {
             Log.write("Restore requested (\(reason))")
-            let result = Engine.shared.restore(displays: displays, targets: targets)
+            let result = Engine.shared.restore(displays: displays, targets: targets, only: window)
             DispatchQueue.main.async {
-                // Unless the Mac started going to sleep meanwhile, let auto-save
-                // resume once the moved windows have had a moment to settle.
-                if self.holdUntil != .distantFuture { self.holdUntil = Date().addingTimeInterval(5) }
+                self.restoresRunning -= 1
+                // Let auto-save resume once the moved windows have had a moment
+                // to settle, without cutting short a longer pause already set
+                // (sleep, wake or a display change).
+                self.holdUntil = max(self.holdUntil, Date().addingTimeInterval(Tuning.holdAfterRestore))
                 if !result.hadLayout {
                     if reportMissing {
                         self.alert("Nothing saved for these displays",
@@ -557,6 +909,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.flash("Everything is already in place")
                 }
             }
+        }
+    }
+
+    /// Restores, then checks again a moment later: macOS and some apps keep
+    /// moving windows for a few seconds after the displays settle.
+    private func restoreWithSecondPass(reason: String) {
+        let key = configKey(currentDisplays())
+        hold(Tuning.secondPassDelay + Tuning.holdAfterRestore)
+        restore(reason: reason, targets: runningTargets())
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.secondPassDelay) { [weak self] in
+            guard let self, self.holdUntil != .distantFuture, configKey(currentDisplays()) == key else { return }
+            self.restore(reason: "\(reason), second pass", targets: runningTargets())
         }
     }
 
@@ -593,29 +957,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         holdUntil = max(holdUntil, Date().addingTimeInterval(seconds))
     }
 
-    /// Every ten seconds, record where the windows are for the current display
-    /// set. The last save before a display change is the layout that gets
-    /// restored afterwards, so nothing here may run mid-change.
+    /// Every Tuning.autoSaveInterval, record where the windows are for the
+    /// current display set. The last save before a display change is the layout
+    /// that gets restored afterwards, so nothing here may run mid-change. The
+    /// same pass puts back windows not seen since the displays changed.
     private func autoSave() {
-        guard defaults.bool(forKey: "AutoSave"), AXIsProcessTrusted(), Date() >= holdUntil else { return }
+        guard defaults.bool(forKey: "AutoSave"), AXIsProcessTrusted(), canSave else { return }
         let displays = currentDisplays()
         guard configKey(displays) == settledKey else { return }
         let now = Date()
         launchHolds = launchHolds.filter { $0.value > now }
         let targets = runningTargets().filter { launchHolds[$0.bundleID] == nil }
         let started = generation
+        let staleBefore = lastDisplayChange
         Engine.shared.queue.async {
             let captured = Engine.shared.capture(targets: targets)
             DispatchQueue.main.async {
                 // Throw the capture away if anything happened while it was being
                 // read: the windows in it may already have been moved by macOS.
-                guard self.generation == started, Date() >= self.holdUntil,
+                guard self.generation == started, self.canSave,
                       configKey(currentDisplays()) == self.settledKey
                 else { return }
                 let held = self.launchHolds
                 let safe = captured.filter { held[$0.key] == nil }
                 Engine.shared.queue.async {
-                    Engine.shared.commit(displays: displays, captured: safe, backup: false)
+                    let moves = Engine.shared.commit(displays: displays, captured: safe, backup: false,
+                                                     staleBefore: staleBefore)
+                    Engine.shared.place(moves)
                 }
             }
         }
@@ -625,14 +993,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Fires for dock and menu-bar changes too, and several times while
     /// displays reconnect. Only act once the display set has really changed,
-    /// and only after it has been quiet for two seconds.
+    /// and only after it has been quiet for Tuning.displaySettleDelay.
     @objc private func screensChanged() {
         if configKey(currentDisplays()) != settledKey { displaysChanged = true }
-        hold(displaysChanged ? 15 : 4)
+        hold(displaysChanged ? Tuning.holdDuringDisplayChange : Tuning.holdDuringScreenTweak)
         settle?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.displaysSettled() }
         settle = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.displaySettleDelay, execute: work)
     }
 
     private func displaysSettled() {
@@ -643,25 +1011,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard changed else { return }
         // Give apps a moment to finish reacting before anything is saved, even
         // when there is no layout to restore for this display set.
-        hold(8)
+        hold(Tuning.holdAfterDisplayChange)
         guard defaults.bool(forKey: "RestoreOnDisplayChange"), AXIsProcessTrusted() else { return }
-        restore(reason: "displays changed", targets: runningTargets())
+        lastDisplayChange = Date()
+        restoreWithSecondPass(reason: "displays changed")
+    }
+
+    /// The Space just shown may hold windows not seen since the displays
+    /// changed. Run a save pass straight away, which puts those back.
+    @objc private func spaceChanged() {
+        generation += 1
+        guard lastDisplayChange != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.spaceSettleDelay) { [weak self] in
+            self?.autoSave()
+        }
     }
 
     @objc private func appLaunched(_ notification: Notification) {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let bundleID = app.bundleIdentifier
         else { return }
-        // Keep auto-save away from this app until its windows have been
+        // Keep auto-save away from this app while its windows open and are
         // restored; otherwise its launch positions would replace the saved ones.
-        launchHolds[bundleID] = Date().addingTimeInterval(10)
+        launchHolds[bundleID] = Date().addingTimeInterval(Tuning.launchWatch)
         generation += 1
         guard defaults.bool(forKey: "RestoreOnAppLaunch"), AXIsProcessTrusted() else { return }
-        // Give the app time to open its windows.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            let targets = runningTargets(only: bundleID)
+        let pid = app.processIdentifier
+        launchWatcher.watch(pid: pid, for: Tuning.launchWatch)
+        // Windows the app opened before the watcher started.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.launchFirstRestoreDelay) { [weak self] in
+            let targets = runningTargets(only: bundleID).filter { $0.pid == pid }
             guard !targets.isEmpty else { return }
             self?.restore(reason: "\(bundleID) launched", targets: targets)
+        }
+    }
+
+    /// A watched app opened a window. Put that window back, and only that one,
+    /// so windows the user has already moved stay where they are.
+    private func windowCreated(pid: pid_t, window: AXUIElement) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.windowCreatedDelay) { [weak self] in
+            guard let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return }
+            let targets = runningTargets(only: bundleID).filter { $0.pid == pid }
+            guard !targets.isEmpty else { return }
+            self?.restore(reason: "\(bundleID) opened a window", targets: targets, window: window)
         }
     }
 
@@ -676,13 +1068,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// restoring it is always right, and a no-op when nothing moved.
     @objc private func didWake() {
         generation += 1
-        holdUntil = Date().addingTimeInterval(20)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+        holdUntil = Date().addingTimeInterval(Tuning.holdAfterWake)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Tuning.wakeRestoreDelay) { [weak self] in
             guard let self else { return }
             self.settledKey = configKey(currentDisplays())
             self.displaysChanged = false
             guard self.defaults.bool(forKey: "RestoreOnDisplayChange"), AXIsProcessTrusted() else { return }
-            self.restore(reason: "woke from sleep", targets: runningTargets())
+            self.lastDisplayChange = Date()
+            self.restoreWithSecondPass(reason: "woke from sleep")
         }
     }
 }

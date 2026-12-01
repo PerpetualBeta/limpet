@@ -20,11 +20,12 @@ Limpet remembers a separate layout for every arrangement of displays (laptop onl
 
 - Saves window positions and sizes automatically, separately for every display arrangement. There is nothing to set up.
 - Restore automatically when displays are connected, disconnected or rearranged.
-- Restore an app's windows when that app launches.
+- Restore an app's windows when that app launches, including windows it opens up to 30 seconds later.
 - Restore after wake from sleep when the displays changed while asleep.
+- Remember windows on other Spaces, and minimised or full-screen windows, and put them back the first time they appear after the displays change.
 - Lives in the menu bar; no Dock icon.
 - No network access, no analytics, no account. Layouts stay in a JSON file on your Mac.
-- Uses only the public macOS Accessibility API.
+- Uses only public macOS APIs: Accessibility, plus the window list to count windows on other Spaces.
 
 ## Install
 
@@ -61,8 +62,11 @@ The menu-bar icon also has:
 
 - A display arrangement is identified by each display's vendor, model, serial number and bounds.
 - For every app, Limpet records each window's frame, title, subrole, document and the roles of its top-level accessibility children.
-- On restore, live windows are matched to saved ones by a score over those fields, so a window is still recognised after its title changes.
-- Each matched window is positioned, sized, then positioned again, which avoids the size being clamped by the display it started on.
+- On restore, live windows are matched to saved ones by a score over those fields, so a window is still recognised after its title changes. Equal scores go to the closest frame, so look-alike windows (several Terminal windows called "zsh") keep their own places.
+- Saving merges window by window. A saved window that is not on screen (on another Space, minimised or full screen) keeps its saved frame for as long as the app still has that many windows. Windows, apps and display setups that go unused for 30, 90 and 180 days are dropped.
+- After a display change, each window on another Space is put back the first time it comes into view (this needs Save Automatically on).
+- Each matched window is positioned, sized, then positioned again, which avoids the size being clamped by the display it started on. A second pass runs 3 seconds after a display change or wake, because macOS and some apps keep moving windows for a few seconds.
+- An app that does not answer within 2 seconds is skipped, so one hung app cannot hold up the rest.
 - Automatic saving pauses during a display change, around sleep and wake, and while a launching app's windows are being restored, so a layout is never overwritten by the mess it is about to fix.
 
 Files Limpet writes:
@@ -72,6 +76,11 @@ Files Limpet writes:
 | `~/Library/Application Support/Limpet/layouts.json` | Saved layouts |
 | `~/Library/Application Support/Limpet/layouts.previous.json` | The layouts file before the last manual save |
 | `~/Library/Logs/Limpet.log` | What was saved and restored, and when |
+| `~/Library/Logs/Limpet.previous.log` | The log before it last reached 1 MB |
+
+Changes to window titles alone are written at most every 5 minutes, so a title that keeps changing does not rewrite the layouts file every 10 seconds.
+
+Limpet cannot move a window from one Space to another: macOS has no public API for that. It restores each window within the Space it is on.
 
 ## Command line
 
